@@ -18,13 +18,17 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"text/tabwriter"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"oras.land/oras-go/v2"
 	"oras.land/oras-go/v2/content"
+	"oras.land/oras-go/v2/content/memory"
 	"oras.land/oras-go/v2/content/oci"
+	"oras.land/oras-go/v2/errdef"
 	"oras.land/oras-go/v2/registry/remote"
 	"oras.land/oras-go/v2/registry/remote/auth"
 	"oras.land/oras-go/v2/registry/remote/credentials"
@@ -34,7 +38,7 @@ import (
 type View struct {
 	*Action
 	Platforms bool
-	Stats     bool // Per-reference cost, unique/shared data, missing blobs, and dedup savings.
+	Stats     bool // Per-reference size, unique/shared data, missing blobs, and dedup savings.
 }
 
 // Run accepts an OCI-layout directory, OCI-layout tarball, or remote reference.
@@ -78,14 +82,17 @@ func printReferences(ctx context.Context, out io.Writer, index ocispec.Index, st
 			row = append(row, strings.Join(ref.platforms, ";"))
 		}
 		if err := w.Write(row); err != nil {
-			return err
+			return fmt.Errorf("writing reference: %w", err)
 		}
 	}
 	w.Flush()
-	return w.Error()
+	if err := w.Error(); err != nil {
+		return fmt.Errorf("writing references: %w", err)
+	}
+	return nil
 }
 
-// printStats writes references sorted by cost, largest first, then totals. Cost
+// printStats writes references sorted by size, largest first, then totals. Size
 // is the size of a reference's distinct blobs; unique is the part no other
 // reference uses (what deleting it would free); shared is the rest.
 func printStats(ctx context.Context, out io.Writer, index ocispec.Index, store content.ReadOnlyStorage, includePlatforms bool) error {
@@ -93,10 +100,11 @@ func printStats(ctx context.Context, out io.Writer, index ocispec.Index, store c
 
 	// Track how many root references use each blob digest to distinguish unique vs shared blobs.
 	uses := map[digest.Digest]int{}
+
 	// Makes deduplicated maps of all blobs and missing blobs across all references for totals
 	stored, missing := map[digest.Digest]int64{}, map[digest.Digest]int64{}
 
-	// Walk each root manifest/index to gather its reachable blobs, missing blobs, cost, and platforms.
+	// Walk each root manifest/index to gather its reachable blobs, missing blobs, size, and platforms.
 	for _, desc := range index.Manifests {
 		ref, err := walkReference(ctx, store, desc)
 		if err != nil {
@@ -109,17 +117,17 @@ func printStats(ctx context.Context, out io.Writer, index ocispec.Index, store c
 		maps.Copy(stored, ref.blobs)
 		maps.Copy(missing, ref.missing)
 	}
-	// Sorts references descending by total blob cost, keeping original index order on ties.
-	slices.SortStableFunc(refs, func(a, b *refWalk) int { return cmp.Compare(b.cost, a.cost) })
+	// Sorts references descending by total blob size, keeping original index order on ties.
+	slices.SortStableFunc(refs, func(a, b *refWalk) int { return cmp.Compare(b.size, a.size) })
 
 	// Make the tab separated table.
-	header := "REFERENCE\tCOST\tUNIQUE\tSHARED\tMISSING"
+	header := "REFERENCE\tSIZE\tUNIQUE\tSHARED\tMISSING"
 	if includePlatforms {
 		header += "\tPLATFORMS"
 	}
 	lines := []string{header}
 
-	// Accumulate total logical size (sum of all individual reference costs before deduplication).
+	// Accumulate total logical size (sum of all individual reference sizes before deduplication).
 	var logical int64
 	for _, ref := range refs {
 		// Sum sizes of blobs referenced only by this root reference.
@@ -129,7 +137,7 @@ func printStats(ctx context.Context, out io.Writer, index ocispec.Index, store c
 				unique += size
 			}
 		}
-		logical += ref.cost
+		logical += ref.size
 
 		// Use the human-readable reference name annotation, falling back to digest if untagged.
 		name := ref.root.Annotations[ocispec.AnnotationRefName]
@@ -137,8 +145,8 @@ func printStats(ctx context.Context, out io.Writer, index ocispec.Index, store c
 			name = ref.root.Digest.String() + " (untagged)"
 		}
 		// Formats row columns.
-		line := strings.Join([]string{name, formatBytes(ref.cost), formatBytes(unique),
-			formatBytes(ref.cost - unique), formatMissing(ref.missing)}, "\t")
+		line := strings.Join([]string{name, formatBytes(ref.size), formatBytes(unique),
+			formatBytes(ref.size - unique), formatMissing(ref.missing)}, "\t")
 		if includePlatforms {
 			line += "\t" + strings.Join(ref.platforms, ";")
 		}
@@ -147,13 +155,14 @@ func printStats(ctx context.Context, out io.Writer, index ocispec.Index, store c
 	// Calculate deduplicated storage total and append summary footer lines.
 	storedBytes := sumSizes(stored)
 	lines = append(lines, "",
-		fmt.Sprintf("references: %d   blobs: %d   stored: %s   logical: %s   saved by dedup: %s", len(refs),
-			len(stored), formatBytes(storedBytes), formatBytes(logical), formatBytes(logical-storedBytes)),
-		"missing blobs: "+formatMissing(missing))
+		fmt.Sprintf("references:\t%d", len(refs)),
+		fmt.Sprintf("blobs:\t%d\tmissing: %s", len(stored), formatMissing(missing)),
+		"stored:\t"+formatBytes(storedBytes),
+		"saved by dedup:\t"+formatBytes(logical-storedBytes))
 	// Format columns with the tabwriter.
 	tw := tabwriter.NewWriter(out, 0, 0, 3, ' ', 0)
 	if _, err := fmt.Fprintln(tw, strings.Join(lines, "\n")); err != nil {
-		return err
+		return fmt.Errorf("writing stats: %w", err)
 	}
 	if err := tw.Flush(); err != nil {
 		return fmt.Errorf("writing stats: %w", err)
@@ -166,68 +175,75 @@ func printStats(ctx context.Context, out io.Writer, index ocispec.Index, store c
 type refWalk struct {
 	store     content.ReadOnlyStorage
 	root      ocispec.Descriptor
+	mu        sync.Mutex              // CopyGraph calls the hooks concurrently.
 	blobs     map[digest.Digest]int64 // Every distinct blob reached, present or missing.
 	missing   map[digest.Digest]int64
-	cost      int64    // Sum of blobs.
-	platforms []string // Distinct image platforms in descriptor order.
+	size      int64    // Sum of blobs.
+	platforms []string // Distinct image platforms, sorted.
 }
 
-// walkReference walks root's index and manifest graph. Missing manifests and
-// indexes are recorded and not descended into, rather than failing the walk.
-// Artifacts count toward blobs but not platforms. Subjects are not followed:
-// they point back at an image that is counted under its own reference.
+// walkReference walks root's graph with oras.CopyGraph. PreCopy records every
+// node and returns oras.SkipNode, so nothing is copied into the memory store.
 func walkReference(ctx context.Context, store content.ReadOnlyStorage, root ocispec.Descriptor) (*refWalk, error) {
 	ref := &refWalk{store: store, root: root, blobs: map[digest.Digest]int64{}, missing: map[digest.Digest]int64{}}
-	if err := ref.walk(ctx, root); err != nil {
-		return nil, err
+	opts := oras.CopyGraphOptions{
+		FindSuccessors: ref.successors,
+		PreCopy:        ref.record,
 	}
-	ref.cost = sumSizes(ref.blobs)
+	if err := oras.CopyGraph(ctx, store, memory.New(), root, opts); err != nil {
+		return nil, fmt.Errorf("walking %s: %w", root.Digest, err)
+	}
+	ref.size = sumSizes(ref.blobs)
+	// Hooks run concurrently, so discovery order is not stable.
+	slices.Sort(ref.platforms)
 	return ref, nil
 }
 
-// Walks through the tree of OCI descriptors.
-func (ref *refWalk) walk(ctx context.Context, desc ocispec.Descriptor) error {
-	if _, done := ref.blobs[desc.Digest]; done {
-		return nil // Repeated subtrees are walked once.
+// record is CopyGraph's PreCopy hook. CopyGraph calls it once per node, root
+// included. It does the size math, marks desc missing if the store lacks it, and
+// returns oras.SkipNode so the content is never copied.
+func (ref *refWalk) record(ctx context.Context, desc ocispec.Descriptor) error {
+	exists, err := ref.store.Exists(ctx, desc)
+	if err != nil {
+		return fmt.Errorf("checking %s: %w", desc.Digest, err)
 	}
-	if present, err := ref.visit(ctx, desc); err != nil || !present {
-		return err
+	ref.mu.Lock()
+	defer ref.mu.Unlock()
+	ref.blobs[desc.Digest] = desc.Size
+	if !exists {
+		ref.missing[desc.Digest] = desc.Size
 	}
-	switch desc.MediaType {
-	// If it is an index, it needs to pulled and its children walked through.
-	case ocispec.MediaTypeImageIndex, "application/vnd.docker.distribution.manifest.list.v2+json":
-		var index ocispec.Index
-		if err := fetchJSON(ctx, ref.store, desc, &index); err != nil {
-			return err
-		}
-		// Walks through the children.
-		for _, child := range index.Manifests {
-			if err := ref.walk(ctx, child); err != nil {
-				return err
-			}
-		}
-	// If it is an image, it needs to be pulled and its platform grabbed.
-	case ocispec.MediaTypeImageManifest, "application/vnd.docker.distribution.manifest.v2+json":
-		return ref.walkManifest(ctx, desc)
-	}
-	return nil
+	return oras.SkipNode
 }
 
-// walkManifest records the config and layers, then the platform of an image
-// manifest: from its descriptor when complete, otherwise from the image config.
-func (ref *refWalk) walkManifest(ctx context.Context, desc ocispec.Descriptor) error {
-	var manifest ocispec.Manifest
-	if err := fetchJSON(ctx, ref.store, desc, &manifest); err != nil {
-		return err
+// successors is CopyGraph's FindSuccessors hook. content.Successors handles the
+// index and manifest types ORAS knows; this only adds platform recording.
+// A missing node has no successors, and record marks it missing afterwards.
+// fetcher is ORAS's caching proxy, so repeat fetches of a manifest are free.
+func (ref *refWalk) successors(ctx context.Context, fetcher content.Fetcher, desc ocispec.Descriptor) ([]ocispec.Descriptor, error) {
+	successors, err := content.Successors(ctx, fetcher, desc)
+	if errors.Is(err, errdef.ErrNotFound) {
+		return nil, nil
 	}
-	configPresent, err := ref.visit(ctx, manifest.Config)
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("finding successors of %s: %w", desc.Digest, err)
 	}
-	for _, layer := range manifest.Layers {
-		if _, err := ref.visit(ctx, layer); err != nil {
-			return err
+	// If it is an image, its platform is grabbed.
+	if desc.MediaType == ocispec.MediaTypeImageManifest ||
+		desc.MediaType == "application/vnd.docker.distribution.manifest.v2+json" {
+		if err := ref.recordPlatform(ctx, fetcher, desc); err != nil {
+			return nil, err
 		}
+	}
+	return successors, nil
+}
+
+// recordPlatform records the platform of an image manifest: from its descriptor
+// when complete, otherwise from the image config.
+func (ref *refWalk) recordPlatform(ctx context.Context, fetcher content.Fetcher, desc ocispec.Descriptor) error {
+	var manifest ocispec.Manifest
+	if err := fetchJSON(ctx, fetcher, desc, &manifest); err != nil {
+		return err
 	}
 	if desc.ArtifactType != "" || desc.Annotations["vnd.docker.reference.type"] != "" ||
 		manifest.ArtifactType != "" || (manifest.Config.MediaType != ocispec.MediaTypeImageConfig &&
@@ -236,44 +252,29 @@ func (ref *refWalk) walkManifest(ctx context.Context, desc ocispec.Descriptor) e
 	}
 	// grab the platform from the metadata.
 	platform := formatPlatform(desc.Platform)
-	if platform == "" && configPresent {
-		// Fetch the image configuration to find the OS.
+	if platform == "" {
+		// Fetch the image configuration to find the OS. A missing config leaves
+		// image empty, so no platform is recorded.
 		var image ocispec.Image
-		if err := fetchJSON(ctx, ref.store, manifest.Config, &image); err != nil {
+		if err := fetchJSON(ctx, fetcher, manifest.Config, &image); err != nil && !errors.Is(err, errdef.ErrNotFound) {
 			return err
 		}
 		platform = formatPlatform(&image.Platform)
 	}
+	if platform == "" {
+		return nil
+	}
 	// If its a new platform, add it to the list.
-	if platform != "" && !slices.Contains(ref.platforms, platform) {
+	ref.mu.Lock()
+	defer ref.mu.Unlock()
+	if !slices.Contains(ref.platforms, platform) {
 		ref.platforms = append(ref.platforms, platform)
 	}
 	return nil
 }
 
-// visit records desc and reports whether its content is in the store.
-func (ref *refWalk) visit(ctx context.Context, desc ocispec.Descriptor) (bool, error) {
-	if _, seen := ref.blobs[desc.Digest]; seen {
-		_, missing := ref.missing[desc.Digest]
-		return !missing, nil
-	}
-	ref.blobs[desc.Digest] = desc.Size
-	exists, err := ref.store.Exists(ctx, desc)
-	if err != nil {
-		return false, fmt.Errorf("checking %s: %w", desc.Digest, err)
-	}
-	if !exists {
-		ref.missing[desc.Digest] = desc.Size
-	}
-	return exists, nil
-}
-
-// fetchJSON caps the size before fetching because content.FetchAll allocates
-// desc.Size bytes up front, and that size comes from untrusted input.
+// fetchJSON fetches desc in full and decodes it into v.
 func fetchJSON(ctx context.Context, fetcher content.Fetcher, desc ocispec.Descriptor, v any) error {
-	if desc.Size > 4<<20 {
-		return fmt.Errorf("%s: size %d exceeds 4 MiB metadata limit", desc.Digest, desc.Size)
-	}
 	data, err := content.FetchAll(ctx, fetcher, desc)
 	if err != nil {
 		return fmt.Errorf("fetching %s: %w", desc.Digest, err)
