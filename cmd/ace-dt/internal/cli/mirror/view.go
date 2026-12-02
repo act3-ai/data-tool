@@ -23,8 +23,11 @@ func newViewCmd(action *mirroractions.Action) *cobra.Command {
 Output:
   default      ref
   --platforms  ref,os/arch[/variant];...   (CSV)
+  --blob       refs whose graph reaches the given digest, one per line;
+               untagged roots print their digest. Combines with --platforms.
   --stats      per-reference cost, unique, shared, and missing data, sorted by
                cost, then totals and space saved by deduplication.
+
                Add --platforms to include a platforms column.`,
 		Example: `  ace-dt mirror view ./sync
   ace-dt mirror view ./images.tar.zst --platforms
@@ -39,6 +42,7 @@ Output:
 	}
 	cmd.Flags().BoolVar(&view.Platforms, "platforms", false, "Include image platforms as a semicolon-separated CSV field")
 	cmd.Flags().BoolVar(&view.Stats, "stats", false, "Show per-reference size, sharing, and missing-blob stats")
+	cmd.Flags().StringVar(&view.Blob, "blob", "", "List only references whose graph reaches this digest (e.g. sha256:...)")
 
 	return cmd
 }

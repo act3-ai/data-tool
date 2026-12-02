@@ -39,12 +39,26 @@ type View struct {
 	*Action
 	Platforms bool
 	Stats     bool // Per-reference size, unique/shared data, missing blobs, and dedup savings.
+	Blob      string
 }
 
 // Run accepts an OCI-layout directory, OCI-layout tarball, or remote reference.
 // By default it writes one complete reference per line, without a header; with
 // Stats it writes a human-readable table instead.
 func (action *View) Run(ctx context.Context, out, _ io.Writer, input string) error {
+	// Validates the blob digest before extracting anything.
+	var blob digest.Digest
+
+	if action.Blob != "" {
+		if action.Stats {
+			return errors.New("--blob and --stats cannot be used together")
+		}
+		parsed, err := digest.Parse(action.Blob)
+		if err != nil {
+			return fmt.Errorf("invalid blob digest %q: %w", action.Blob, err)
+		}
+		blob = parsed
+	}
 	// Extracts the tarball.
 	dir, err := os.MkdirTemp("", "ace-dt-mirror-view-*")
 	if err != nil {
@@ -56,6 +70,9 @@ func (action *View) Run(ctx context.Context, out, _ io.Writer, input string) err
 	index, store, err := openViewInput(ctx, input, dir)
 	if err != nil {
 		return err
+	}
+	if blob != "" {
+		return printBlobUsers(ctx, out, index, store, blob, action.Platforms)
 	}
 	if action.Stats {
 		return printStats(ctx, out, index, store, action.Platforms)
@@ -79,6 +96,37 @@ func printReferences(ctx context.Context, out io.Writer, index ocispec.Index, st
 			if err != nil {
 				return err
 			}
+			row = append(row, strings.Join(ref.platforms, ";"))
+		}
+		if err := w.Write(row); err != nil {
+			return fmt.Errorf("writing reference: %w", err)
+		}
+	}
+	w.Flush()
+	if err := w.Error(); err != nil {
+		return fmt.Errorf("writing references: %w", err)
+	}
+	return nil
+}
+
+// printBlobUsers writes, as csv in index order, every root reference whose graph reaches blob. Missing blobs still match because
+// walkReference records them from their descriptors. Untagged roots fall back to their digest.
+func printBlobUsers(ctx context.Context, out io.Writer, index ocispec.Index, store content.ReadOnlyStorage, blob digest.Digest, includePlatforms bool) error {
+	w := csv.NewWriter(out)
+	for _, desc := range index.Manifests {
+		ref, err := walkReference(ctx, store, desc)
+		if err != nil {
+			return err
+		}
+		if _, ok := ref.blobs[blob]; !ok {
+			continue
+		}
+		name := desc.Annotations[ocispec.AnnotationRefName]
+		if name == "" {
+			name = desc.Digest.String()
+		}
+		row := []string{name}
+		if includePlatforms {
 			row = append(row, strings.Join(ref.platforms, ";"))
 		}
 		if err := w.Write(row); err != nil {
