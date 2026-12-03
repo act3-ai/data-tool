@@ -68,6 +68,12 @@ func (action *View) Run(ctx context.Context, out, _ io.Writer, input string) err
 
 	// Determines the input type is and opens it.
 	index, store, err := openViewInput(ctx, input, dir)
+
+	// oras OCI stores also list untagged child manifests in index.json; they are already covered by their tagged parent and would print as blank rows.
+	index.Manifests = slices.DeleteFunc(index.Manifests, func(d ocispec.Descriptor) bool {
+		return d.Annotations[ocispec.AnnotationRefName] == ""
+	})
+
 	if err != nil {
 		return err
 	}
@@ -121,11 +127,8 @@ func printBlobUsers(ctx context.Context, out io.Writer, index ocispec.Index, sto
 		if _, ok := ref.blobs[blob]; !ok {
 			continue
 		}
-		name := desc.Annotations[ocispec.AnnotationRefName]
-		if name == "" {
-			name = desc.Digest.String()
-		}
-		row := []string{name}
+		row := []string{desc.Annotations[ocispec.AnnotationRefName]}
+
 		if includePlatforms {
 			row = append(row, strings.Join(ref.platforms, ";"))
 		}
@@ -188,12 +191,8 @@ func printStats(ctx context.Context, out io.Writer, index ocispec.Index, store c
 		logical += ref.size
 
 		// Use the human-readable reference name annotation, falling back to digest if untagged.
-		name := ref.root.Annotations[ocispec.AnnotationRefName]
-		if name == "" {
-			name = ref.root.Digest.String() + " (untagged)"
-		}
 		// Formats row columns.
-		line := strings.Join([]string{name, formatBytes(ref.size), formatBytes(unique),
+		line := strings.Join([]string{ref.root.Annotations[ocispec.AnnotationRefName], formatBytes(ref.size), formatBytes(unique),
 			formatBytes(ref.size - unique), formatMissing(ref.missing)}, "\t")
 		if includePlatforms {
 			line += "\t" + strings.Join(ref.platforms, ";")
