@@ -26,8 +26,11 @@ List the root references in <input>, one per line with no header
 Output:
   default      ref
   --platforms  ref,os/arch[/variant];...   (CSV)
+  --blob       refs whose graph reaches the given digest, one per line;
+               untagged roots print their digest. Combines with --platforms.
   --stats      per-reference cost, unique, shared, and missing data, sorted by
                cost, then totals and space saved by deduplication.
+
                Add --platforms to include a platforms column.
 
 ## Usage
@@ -49,9 +52,10 @@ ace-dt mirror view <input> [flags]
 
 ```plaintext
 Options:
-  -h, --help        help for view
-      --platforms   Include image platforms as a semicolon-separated CSV field
-      --stats       Show per-reference size, sharing, and missing-blob stats
+      --blob string   List only references whose graph reaches this digest (e.g. sha256:...)
+  -h, --help          help for view
+      --platforms     Include image platforms as a semicolon-separated CSV field
+      --stats         Show per-reference size, sharing, and missing-blob stats
 ```
 
 ## Options inherited from parent commands
