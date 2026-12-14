@@ -35,7 +35,7 @@ require (
 	golang.org/x/text v0.44.0
 	k8s.io/apimachinery v0.37.2
 	k8s.io/utils v0.0.0-20261023123148-ca04ba58ecab
-	oras.land/oras-go/v2 v2.7.0
+	oras.land/oras-go/v2 v2.7.1
 	sigs.k8s.io/yaml v1.6.0
 )
 
