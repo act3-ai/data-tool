@@ -13,7 +13,7 @@ require (
 	github.com/dustin/go-humanize v1.1.0
 	github.com/fatih/color v1.19.0
 	github.com/fortytw2/leaktest v1.3.0
-	github.com/go-ozzo/ozzo-validation/v4 v4.5.0
+	github.com/go-ozzo/ozzo-validation/v4 v4.6.0
 	github.com/google/go-containerregistry v0.22.1
 	github.com/gosuri/uitable v0.0.4
 	github.com/hashicorp/go-version v1.9.0
